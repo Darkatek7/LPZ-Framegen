@@ -53,6 +53,7 @@ static pid_t find_game(void) {
 static intptr_t sym(pid_t pid, const char *lib, const char *name) {
   uint32_t h = 0; if (kernel_dynlib_handle(pid, lib, &h)) return 0; return kernel_dynlib_dlsym(pid, h, name);
 }
+#include <signal.h>
 #define BASE 0x400000
 #define HOOK (BASE + 0x852213b)
 static const uint8_t ORIG[5] = {0xe8, 0xd0, 0x70, 0xa4, 0x00};
@@ -297,6 +298,29 @@ static void trip_sample(struct mh_state *s) {
   }
   g_tr_last = s->ring_i - 1;
 }
+/* v1.2: durante o jogo, confere o que a frame gen precisa (motion blur desligado, resolucao interna do LPZ, ate 60%).
+ * Se outro payload mudou (ex.: um unlocker que reaplica as dele), restaura com o jogo congelado um instante e avisa
+ * uma vez. Bytes desconhecidos ficam como estao (o boot3 ja avisou na abertura). */
+static int g_enf_warned;
+static void enforce_needs(pid_t pid, FILE *f) {
+  static const uint32_t MB_RVA[2] = {0x4067792u, 0x64bbf36u};
+  static const uint8_t MB_ORIG[6] = {0x8a, 0x80, 0x28, 0x05, 0x00, 0x00}, MB_PATCH[6] = {0x30, 0xc0, 0x90, 0x90, 0x90, 0x90};
+  static const uint8_t RES_ORIG[18] = {0xc4, 0xe2, 0x79, 0x18, 0x05, 0x23, 0x0c, 0x99, 0x03, 0xc5, 0xf8, 0x13, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3};
+  static const uint8_t RES_TAIL[13] = {0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0x89, 0x87, 0x94, 0x00, 0x00, 0x00, 0xc3};
+  float fv = RES_VAL[g_res_boot] / 100.0f;
+  uint8_t want[18]; want[0] = 0xb8; memcpy(want + 1, &fv, 4); memcpy(want + 5, RES_TAIL, 13);
+  uint8_t cur[18]; int fix_mb[2] = {0, 0}, fix_res = 0;
+  for (int i = 0; i < 2; i++) if (!kernel_proc_copyout(pid, BASE + MB_RVA[i], cur, 6) && !memcmp(cur, MB_ORIG, 6)) fix_mb[i] = 1;
+  if (!kernel_proc_copyout(pid, BASE + 0x62eadc0u, cur, 18) && memcmp(cur, want, 18) &&
+      (!memcmp(cur, RES_ORIG, 18) || (cur[0] == 0xb8 && !memcmp(cur + 5, RES_TAIL, 13)))) fix_res = 1;
+  if (!fix_mb[0] && !fix_mb[1] && !fix_res) return;
+  int frozen = !kill(pid, SIGSTOP);
+  for (int i = 0; i < 2; i++) if (fix_mb[i]) write_code(pid, BASE + MB_RVA[i], MB_PATCH, 6);
+  if (fix_res) write_code(pid, BASE + 0x62eadc0u, want, 18);
+  if (frozen) kill(pid, SIGCONT);
+  fprintf(f, "outro payload mudou o que a frame gen precisa (motion blur %d %d, resolucao %d): restaurado\n", fix_mb[0], fix_mb[1], fix_res);
+  if (!g_enf_warned) { g_enf_warned = 1; notify("LPZ Framegen: another mod changed the resolution or motion blur. LPZ set them back"); }
+}
 static void trip_report(FILE *f, int t, struct mh_state *s) {
   for (int k = 0; k < 2; k++) if (g_it_n[k]) {
     fprintf(f, "t=%d tempo do jogo (frame gen %s): media %.1f ms, max %.1f ms, atrasados %.1f%% (%lu de %lu)\n", t, k ? "LIGADA" : "desligada",
@@ -329,12 +353,17 @@ static int ext_ready(void) { return g_ext_addr[0] && g_ext_addr[1] && g_ext_cnt[
 static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
   g_va = s->va; g_lp = LP_PIPES[s->pipe_kind - 1];
   g_vg_hold = 0;
-  if (g_lp->need_ext && !g_ext_addr[0] && !ext_scan(pid, f)) { fprintf(f, "vetores do jogo: texturas nao achadas\n"); return 0; }
+  if (g_lp->need_ext && !g_ext_addr[0] && !ext_scan(pid, f)) { fprintf(f, "vetores do jogo: texturas nao achadas\n"); remove("/data/lpz/modo_em_teste"); return 0; }
   if (g_lp->need_ext && !ext_ready()) {                 /* tela de carregamento: as texturas ainda sao provisorias */
     g_vg_hold = 1; fprintf(f, "vetores do jogo: esperando o jogo carregar (vetores %u, profundidade %u referencias)\n", g_ext_cnt[0], g_ext_cnt[1]);
-    notify("LPZ Framegen: waiting for the game to load");
+    notify("LPZ Framegen: 60 FPS starts when the game finishes loading");
   }
-  if (g_lp->need_ext && (!g_ext_addr[0] || !g_ext_addr[1] || g_ext_w[0] > ((g_lp == &LH50 || g_lp == &LG50 || g_lp == &MG) ? 2304u : 2580u) || g_ext_h[0] > ((g_lp == &LH50 || g_lp == &LG50 || g_lp == &MG) ? 1296u : 1452u))) { fprintf(f, "vetores do jogo: texturas fora do previsto\n"); return 0; }
+  if (g_lp->need_ext && (!g_ext_addr[0] || !g_ext_addr[1] || g_ext_w[0] > ((g_lp == &LH50 || g_lp == &LG50 || g_lp == &MG) ? 2304u : 2580u) || g_ext_h[0] > ((g_lp == &LH50 || g_lp == &LG50 || g_lp == &MG) ? 1296u : 1452u))) {
+    fprintf(f, "vetores do jogo: texturas fora do previsto (%ux%u)\n", g_ext_w[0], g_ext_h[0]);
+    /* a frame gen foi feita para ate 60% (2304x1296); acima disso (outro patch com Game tweaks Off) avisa em vez de sumir */
+    if (g_ext_addr[0] && g_ext_w[0] > 2304u) notify("LPZ Framegen: resolution is above 60%. Set it to 60% or lower in your other mod");
+    remove("/data/lpz/modo_em_teste");   /* recusa de proposito: nao e queda (a protecao nao deve trocar de modo) */
+    return 0; }
   uint64_t tbl_bytes = 2ULL * LP_NVAR * g_lp->npasses * (uint64_t)g_lp->table_sz;
   uint8_t *code = malloc(g_lp->code_len), *tables = calloc(1, tbl_bytes), *streams = calloc(1, 8 * MH_STREAM_SLOT);
   if (!code || !tables || !streams) { free(code); free(tables); free(streams); return 0; }
@@ -421,7 +450,7 @@ static void guard_set(uint32_t kind) {
   FILE *gm = fopen(MODE_GUARD, "w"); if (gm) { fprintf(gm, "%u\n", kind); fclose(gm); }
   g_guard_on = 0; g_guard_t = -1;                        /* o laco principal arma a contagem */
 }
-static uint32_t want_kind(void) { if (!g_has_lsfg) return g_set.modo == 7 ? 9u : 0u;
+static uint32_t want_kind(void) { if (!g_has_lsfg) return 9u;   /* so MihawkGen + Guard */
   return g_set.modo == 7 ? 9u : g_set.modo == 6 ? 8u : g_set.modo == 5 ? 7u : g_set.modo == 4 ? 5u : g_set.modo == 3 ? 6u : g_set.modo == 2 ? 4u : g_set.modo == 1 ? 1u + (uint32_t)g_set.fluxo : 0u; }
 static uint64_t kind_size(uint32_t kind) { return kind ? LP_PIPES[kind - 1]->total : MP_OFF_TOTAL; }
 /* espaco que sobra na lista do jogo a cada quadro (os quadros pulados acontecem quando falta) */
@@ -643,17 +672,19 @@ int main(void) {
   if (!access(MODE_GUARD, F_OK)) {                     /* a ultima montagem de modo nao chegou aos 15 s: caiu */
     FILE *gm = fopen(MODE_GUARD, "r"); int bad = -1; if (gm) { if (fscanf(gm, "%d", &bad) != 1) bad = -1; fclose(gm); }
     remove(MODE_GUARD);
-    /* volta para o padrao testado (MihawkGen + Guard, preset Balanced); se foi ele que caiu, MihawkGen sem Guard */
-    if (bad == 9) { g_set.modo = 0; g_set.preset = PRESET_CUSTOM; } else { g_set.modo = 7; g_set.preset = 1; }
+    /* volta para o padrao (MihawkGen + Guard, Balanced). Se foi ele que caiu: frame gen desligada (sem modo pior escondido;
+     * a pessoa liga de novo pelo menu) */
+    int off = bad == 9 || !g_has_lsfg;
+    g_set.modo = 7; g_set.preset = 1; if (off) g_set.fg = 0;
     g_set.fluxo = 0; g_modo_saved = g_set.modo; g_fluxo_saved = 0; settings_save();
     g_guard_msg = bad;
-    notify(g_set.modo == 7 ? "LPZ Framegen: the last mode crashed the game - switched back to Balanced (MihawkGen + Guard)"
-                           : "LPZ Framegen: MihawkGen + Guard crashed the game - switched to MihawkGen (no Guard)");
+    notify(off ? "LPZ Framegen: the game closed unexpectedly, so 60 FPS was turned off. Turn it back on in the menu"
+               : "LPZ Framegen: the game closed unexpectedly. Back to the Balanced preset");
   }
   pid_t pid = find_game(); fprintf(f, "lpz framegen mihawk modo=%d pid=%d passes=%d kernels=%d total=%#llx\n", MODE, pid, MP_NPASSES, MP_NKERNELS, MP_OFF_TOTAL);
   if (pid < 0) { fclose(f); notify("LPZ Framegen: open GTA VI first"); return 1; }
   uint8_t cur[5]; kernel_proc_copyout(pid, HOOK, cur, 5);
-  if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("LPZ Framegen: hook already in use"); return 1; }
+  if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("LPZ Framegen: another frame gen mod is running. Remove it and restart the console"); return 1; }
   struct mh_state s; memset(&s, 0, sizeof s);
   s.fn_dmsize  = sym(pid, "libkernel.sprx", "sceKernelGetDirectMemorySize");
   s.fn_alloc   = sym(pid, "libkernel.sprx", "sceKernelAllocateDirectMemory");
@@ -676,14 +707,14 @@ int main(void) {
   s.fila_max = g_set.fila; s.fg_on = g_set.fg;
   s.mask_c1 = COMBOS[g_set.c_menu].mask; s.mask_c2 = COMBOS[g_set.c_fg].mask;
   for (int i = 0; i < 2; i++) g_game[i] = kernel_proc_getlong(pid, BASE + 0xE3BEE20 + i * 32);
-  uint32_t gst[10]; kernel_proc_copyout(pid, BASE + 0xE7C7F00, gst, sizeof gst);
+  uint32_t gst[11]; kernel_proc_copyout(pid, BASE + 0xE7C7F00, gst, sizeof gst);
   g_gen = *(uint64_t *)&gst[2]; s.gen_idx = (int32_t)gst[1];
-  fprintf(f, "3o buffer: estado=%u indice=%u va=%#lx; buffers nossos=%u (4o: indice %u, va %#lx)\n", gst[0], gst[1], g_gen,
-          gst[9], gst[9] == 2 ? gst[1] + 1 : 0, gst[9] == 2 ? g_gen + 0x2000000 : 0);
-  if (gst[0] != 2 || !g_gen) { fclose(f); notify("LPZ Framegen: start the game with lpz_boot3 loaded"); return 1; }
-  /* quadro extra: so com o 4o buffer (boot3 da Private). Conta corrente da tela em unidades de 1 atualizacao (16,67 ms) */
+  /* +0x24: registros de buffers depois do 1o; +0x28: vezes que o 3o buffer foi acrescentado de novo (boot3 da v1.1.2) */
+  fprintf(f, "3o buffer: estado=%u indice=%u va=%#lx; registros extras=%u, 3o buffer acrescentado de novo=%u\n", gst[0], gst[1], g_gen, gst[9], gst[10]);
+  if (gst[0] != 2 || !g_gen) { fclose(f); notify("LPZ Framegen: GTA VI was opened before LPZ. Close the game and open it again"); return 1; }
+  /* quadro extra (experimento da Private, 4o buffer): so com o boot3 FOUR_BUF e /data/lpz/quadro_extra */
   s.gen_idx2 = -1;
-  if (gst[9] == 2) {
+  if (gst[9] == 2 && !access("/data/lpz/quadro_extra", F_OK)) {
     /* desligado por padrao: com a GPU no limite (cidade), a rede 2x atrasou o jogo (35 -> 36,6 ms) e piorou.
      * Para testar: criar /data/lpz/quadro_extra */
     g_gen2 = g_gen + 0x2000000; s.gen_idx2 = (int32_t)gst[1] + 1; s.dbl_on = !access("/data/lpz/quadro_extra", F_OK);
@@ -692,13 +723,13 @@ int main(void) {
     fprintf(f, "quadro extra: ligado (relogio %.1f MHz, conta corrente da tela)\n", g_tsc_mhz);
   }
   if (!s.fn_dmsize || !s.fn_alloc || !s.fn_map || !s.fn_munmap || !s.fn_release || !s.fn_submit || !s.fn_setflip || !s.fn_mmap || !s.fn_wait || !g_game[0] || !g_game[1]) {
-    fclose(f); notify("LPZ Framegen: unresolved symbol"); return 1;
+    fclose(f); notify("LPZ Framegen: this game or firmware version isn't supported"); return 1;
   }
   /* monta tudo antes de tocar no jogo */
   if (kernel_proc_copyin(pid, &s, MH_STATE_ADDR, sizeof s)) { fprintf(f, "falha estado\n"); fclose(f); return 1; }
   int rc = write_code(pid, MH_BLOB_ADDR, BLOB, sizeof BLOB);
   uint8_t chk[16]; kernel_proc_copyout(pid, MH_BLOB_ADDR, chk, 16);
-  if (rc || memcmp(chk, BLOB, 16)) { fprintf(f, "falha blob\n"); fclose(f); notify("LPZ Framegen: injection failed"); return 1; }
+  if (rc || memcmp(chk, BLOB, 16)) { fprintf(f, "falha blob\n"); fclose(f); notify("LPZ Framegen: couldn't start. Close GTA VI and open it again"); return 1; }
   uint64_t magic = MH_MAGIC; kernel_proc_copyin(pid, &magic, MH_STATE_ADDR, 8);
   int32_t rel = (int32_t)(MH_BLOB_ADDR - (HOOK + 5));
   uint8_t mine[5] = {0xe8}; memcpy(mine + 1, &rel, 4);
@@ -719,7 +750,7 @@ int main(void) {
   g_disp_fmt = s.fmt == 24 ? 50u : 56u;
   if (s.fmt == 24) {   /* HDR: o jogo muda os buffers de tela (10 bits, comprimidos) e as texturas internas: nao liga */
     fprintf(f, "HDR ligado: frame gen nao suportada ainda\n");
-    notify("LPZ Framegen: HDR is not supported yet - turn off HDR in PS5 settings");
+    notify("LPZ Framegen: 60 FPS doesn't work with HDR yet. Turn off HDR in the PS5 settings");
   }
   g_stg = s.stg;
   if (s.stage == 3 && g_stg) {   /* teste da area de passagem: 64 bytes ida e volta */
@@ -804,7 +835,7 @@ int main(void) {
         if (ext_scan(pid, f) && ext_ready() && g_ext_w[0] <= 2580 && g_ext_h[0] <= 1452) {
           int r = (g_ext_addr[0] != a0 || g_ext_addr[1] != a1 || g_ext_addr[2] != a2) ? lsfg_rebuild(pid, f, &s) : 1;
           if (r) { g_vg_hold = 0; apply_live(pid); t_vg_on = t; fprintf(f, "t=%d vetores do jogo prontos: frame gen ligada\n", t);
-                   notify("LPZ Framegen: ready - frame generation ON"); }
+                   notify("LPZ Framegen: 60 FPS is on. Menu: hold L1 + R1 + Right"); }
         }
         RD();
       }
@@ -844,6 +875,7 @@ int main(void) {
       if (t == 10 || t == 30 || t == 90 || (t > 90 && t % 120 == 0)) pace_report(f, &s);
       if (s.stage == 5) trip_sample(&s);
       if (t % 30 == 0) trip_report(f, t, &s);
+      if (t % 5 == 2) enforce_needs(pid, f);
       if (t % 30 == 5 && s.pipe_kind >= 1 && g_lp->scr_wave) {    /* registrador de scratch do jogo (guardado pela lista) */
         uint32_t tr = 0xdeadbeef; kernel_proc_copyout(pid, s.va + g_lp->off_mark + 0x100, &tr, 4);
         fprintf(f, "t=%d TMPRING do jogo=%#x (o nosso=%#x)\n", t, tr, g_lp->scr_waves | ((g_lp->scr_wave >> 10) << 12));

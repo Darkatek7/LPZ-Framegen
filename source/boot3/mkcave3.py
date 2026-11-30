@@ -24,6 +24,8 @@ push r8
 push r9
 sub rsp, 0x20
 movabs rax, {STATE:#x}
+cmp dword ptr [rax], 2
+je again
 cmp dword ptr [rax], 0
 jne done
 mov dword ptr [rax + 0x20], r8d
@@ -77,6 +79,30 @@ mov qword ptr [rcx + 0x10], 0
 mov qword ptr [rcx + 0x18], 0
 inc dword ptr [rbp - 0x28]
 mov dword ptr [rdx], 2
+jmp done
+again:
+inc dword ptr [rax + 0x24]
+movabs rcx, {FMT:#x}
+movzx ecx, byte ptr [rcx]
+cmp ecx, 24
+je done
+cmp dword ptr [rbp - 0x18], 0
+jne done
+mov r8d, dword ptr [rbp - 0x28]
+cmp r8d, dword ptr [rax + 0x20]
+jne done
+cmp r8d, dword ptr [rax + 4]
+jne done
+mov rcx, qword ptr [rbp - 0x20]
+shl r8, 5
+add rcx, r8
+mov rdx, qword ptr [rax + 8]
+mov qword ptr [rcx], rdx
+mov qword ptr [rcx + 8], 0
+mov qword ptr [rcx + 0x10], 0
+mov qword ptr [rcx + 0x18], 0
+inc dword ptr [rbp - 0x28]
+inc dword ptr [rax + 0x28]
 done:
 add rsp, 0x20
 pop r9

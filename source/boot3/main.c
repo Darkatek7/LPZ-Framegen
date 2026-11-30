@@ -100,7 +100,7 @@ static int try_patch(pid_t pid) {
   /* rotina do 3o buffer + troca da chamada do registro */
   uint8_t h[5]; kernel_proc_copyout(pid, CAVE_HOOK, h, 5);
   if (memcmp(h, CAVE_ORIG, 5)) { fprintf(g_log, "chamada do registro diferente: %02x%02x%02x%02x%02x\n", h[0], h[1], h[2], h[3], h[4]); return -5; }
-  static const uint8_t zero[0x28];
+  static const uint8_t zero[0x30];   /* estado da rotina: ate +0x28 (contadores de registros extras) */
   kernel_proc_copyin(pid, zero, CAVE_STATE, sizeof zero);
   int r1 = write_code(pid, CAVE_ADDR, CAVE_CODE, sizeof CAVE_CODE);
   int r2 = write_code(pid, CAVE_HOOK, CAVE_CALL, 5);
@@ -109,23 +109,15 @@ static int try_patch(pid_t pid) {
   fprintf(g_log, "3o buffer: rotina rc=%d gancho rc=%d confere=%d\n", r1, r2, ok);
   return ok ? 1 : -6;
 }
-/* Correcoes do jogo trazidas do gtavi-unlockfps (PPSA38500 01.002.001), so as correcoes:
+/* Alteracoes no jogo (PPSA38500 01.002.001; locais publicados pelo gtavi-unlockfps), v1.2: so
  *  close_fix   - CE-108255-1 ao fechar o jogo: pula a checagem sincrona SAVEDATAA00/SPACECHECK00.dat
- *  weather_fix - devolve a variacao de clima
- * Cada trecho so e escrito se estiver com os bytes originais; se ja estiver corrigido (pelo desbloqueador),
- * fica como esta. Grupo com bytes desconhecidos ou misturados: nao mexe. */
+ *  motion blur - desligado (a frame gen precisa)
+ *  resolucao   - interna ate 60% (a frame gen precisa; sobrescreve a de outro payload na mesma forma)
+ * O resto (graficos, clima) fica com o jogo ou com outro payload. Cada trecho so e escrito se estiver com os
+ * bytes originais (ou ja na forma conhecida); bytes desconhecidos: nao mexe. */
 struct fix_site { uint32_t rva; uint8_t len; uint8_t orig[20], patch[20]; };
 static const struct fix_site CLOSE_FIX[] = {
   {0x65742c0u, 7, {0x48,0x8d,0x9d,0x54,0xfe,0xff,0xff}, {0x31,0xdb,0xe9,0x49,0x04,0x00,0x00}},   /* lea rbx,[rbp-0x1ac] -> xor ebx,ebx; jmp */
-};
-static const struct fix_site WEATHER_FIX[] = {
-  {0x14e749fu, 4, {0x41,0x8b,0x0c,0x90}, {0x89,0xd1,0x66,0x90}},
-  {0x14e744du, 3, {0x8d,0x42,0xff}, {0x8d,0x42,0x72}},
-  {0x14e7445u, 4, {0x41,0x8b,0x04,0x90}, {0x89,0xd0,0x66,0x90}},
-  {0x14e7439u, 5, {0x4c,0x8b,0x44,0xfe,0x08}, {0x0f,0x1f,0x44,0x00,0x00}},
-  {0x14e7435u, 4, {0x41,0x89,0x57,0x08}, {0x0f,0x1f,0x40,0x00}},
-  {0x14e742cu, 6, {0x44,0x0f,0xb7,0x4c,0xfe,0x10}, {0x41,0xb9,0xb5,0x00,0x00,0x00}},
-  {0x14e7421u, 9, {0x48,0x8b,0x74,0xd6,0x08,0x48,0x8d,0x3c,0xbf}, {0x6b,0xc0,0x43,0x66,0x0f,0x1f,0x44,0x00,0x00}},
 };
 /* graficos para a frame gen (enderecos do GTA VI 01.002.001; so aplica se o original bater):
  *   motion blur desligado (o borrao estraga o quadro gerado), sombras e volumetricos mais leves (folga de GPU
@@ -134,12 +126,6 @@ static const struct fix_site MB_FIX[] = {
   {0x4067792u, 6, {0x8a,0x80,0x28,0x05,0x00,0x00}, {0x30,0xc0,0x90,0x90,0x90,0x90}},   /* motion blur: mov al,[rax+0x528] -> xor al,al */
   {0x64bbf36u, 6, {0x8a,0x80,0x28,0x05,0x00,0x00}, {0x30,0xc0,0x90,0x90,0x90,0x90}},   /* motion blur (2o) */
 };
-/* modo Performance (padrao; menu: Graphics): sombras e volumetricos mais leves. Native: como o jogo vem */
-static const struct fix_site GFX_FIX[] = {
-  {0x3f74417u, 6, {0x8b,0x83,0x64,0x0c,0x00,0x00}, {0xb8,0x01,0x00,0x00,0x00,0x90}},   /* sombras: mapa tier 1 (1280) */
-  {0x3f741b9u, 6, {0x8b,0x83,0xa8,0x0d,0x00,0x00}, {0x31,0xc0,0x90,0x90,0x90,0x90}},   /* volumetricos (raymarch) tier 0 */
-  {0x3f741c5u, 6, {0x8b,0x83,0xa4,0x0d,0x00,0x00}, {0x31,0xc0,0x90,0x90,0x90,0x90}},   /* volumetricos (luz) tier 0 */
-};
 /* resolucao interna: TAA2U::Update() vira "escala fixa" (18 bytes): mov eax,<escala>; mov [rdi+0x90],eax;
  * mov [rdi+0x94],eax; ret. A frame gen foi feita para 60% (2304x1296 numa saida 4K). */
 static struct fix_site g_res_fix = {0x62eadc0u, 18,
@@ -147,17 +133,25 @@ static struct fix_site g_res_fix = {0x62eadc0u, 18,
 static int read_res_pct(void) {   /* "res_pct=" no config do LPZ (menu: Render resolution); padrao 60 */
   int v = 60; FILE *c = fopen("/data/lpz/config.txt", "r");
   if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "res_pct=", 8)) v = atoi(l + 8); fclose(c); }
-  return v >= 50 && v <= 67 ? v : 60;
-}
-static int read_native_gfx(void) {   /* "graficos_nativos=1" no config do LPZ (menu: Graphics = Native) */
-  int v = 0; FILE *c = fopen("/data/lpz/config.txt", "r");
-  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "graficos_nativos=", 17)) v = atoi(l + 17); fclose(c); }
-  return v != 0;
+  return v >= 50 && v <= 60 ? v : 60;   /* 50 a 60%: acima disso a frame gen nao cabe (configs antigas com 65/67 viram 60) */
 }
 static void build_res_fix(int pct) {
   float f = pct / 100.0f; uint32_t b; memcpy(&b, &f, 4);
   static const uint8_t tail[13] = {0x89,0x87,0x90,0x00,0x00,0x00, 0x89,0x87,0x94,0x00,0x00,0x00, 0xc3};
   g_res_fix.patch[0] = 0xb8; memcpy(g_res_fix.patch + 1, &b, 4); memcpy(g_res_fix.patch + 5, tail, 13);
+}
+/* resolucao interna: se o trecho esta original, aplica. Se outro payload (ex.: o unlocker) ja trocou a funcao pela
+ * mesma forma com outra escala, sobrescreve a escala com a do LPZ. Bytes desconhecidos: nao arrisca. */
+static void enforce_res(pid_t pid, int pct) {
+  uint8_t cur[18]; const struct fix_site *r = &g_res_fix;
+  if (kernel_proc_copyout(pid, BASE + r->rva, cur, 18)) { fprintf(g_log, "resolucao: leitura falhou\n"); return; }
+  if (!memcmp(cur, r->patch, 18)) { fprintf(g_log, "resolucao: ja estava em %d%%\n", pct); return; }
+  int ours_shape = cur[0] == 0xb8 && !memcmp(cur + 5, r->patch + 5, 13);
+  if (memcmp(cur, r->orig, 18) && !ours_shape) { fprintf(g_log, "resolucao: bytes desconhecidos (outro payload?), nao aplicada\n"); notify("LPZ Framegen: another mod changed the game's resolution. Turn off its resolution option"); return; }
+  if (ours_shape) { float v; memcpy(&v, cur + 1, 4); fprintf(g_log, "resolucao: outro payload deixou %.0f%%, sobrescrevendo\n", v * 100.0f); }
+  int rc = write_code(pid, BASE + r->rva, r->patch, 18);
+  if (!rc && (kernel_proc_copyout(pid, BASE + r->rva, cur, 18) || memcmp(cur, r->patch, 18))) rc = -1;
+  fprintf(g_log, "resolucao interna (TAA2U): aplicada rc=%d\n", rc);
 }
 static void apply_fix_group(pid_t pid, const struct fix_site *s, int n, const char *name) {
   int orig = 1, done = 1; uint8_t cur[sizeof s->orig];   /* mesmo tamanho dos bytes guardados (antes 10: o de 18 estourava) */
@@ -181,7 +175,7 @@ int main(void) {
   g_log = fopen("/data/lpz/boot3.txt", "w"); if (!g_log) return 1;
   setvbuf(g_log, NULL, _IONBF, 0);
   fprintf(g_log, "lpz framegen boot3: esperando o GTA VI abrir\n");
-  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ Framegen: close GTA VI and run again"); return 1; }
+  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ Framegen: GTA VI was already open. Close it and open it again"); return 1; }
 #ifndef WAIT_FOREVER
   notify("LPZ Framegen: ready. Start GTA VI");
 #endif
@@ -191,7 +185,7 @@ int main(void) {
 #else
   while (ms_now() - start < 600000) { pid = find_game(); if (pid > 0) break; usleep(1000); }
 #endif
-  if (pid <= 0) { fprintf(g_log, "o jogo nao abriu em 10 min\n"); fclose(g_log); notify("LPZ Framegen: timed out"); return 1; }
+  if (pid <= 0) { fprintf(g_log, "o jogo nao abriu em 10 min\n"); fclose(g_log); notify("LPZ Framegen: GTA VI wasn't opened in time. Load LPZ again"); return 1; }
   fprintf(g_log, "pid=%d achado em %ld ms\n", pid, ms_now() - start);
   int r = 0, tries = 0;
   for (; tries < 5000; tries++) {                       /* ate ~5 s de tentativas */
@@ -203,16 +197,15 @@ int main(void) {
   }
   fprintf(g_log, "resultado=%d tentativas=%d\n", r, tries);
   if (r != 0) { int frozen = !kill(pid, SIGSTOP);         /* correcoes do jogo (do desbloqueador) */
+    /* v1.2: o LPZ so mexe no que a frame gen precisa (motion blur desligado, resolucao interna ate 60%) e na correcao
+     * de fechar o jogo. Graficos, clima etc. ficam com o jogo ou com outro payload. */
     apply_fix_group(pid, CLOSE_FIX, 1, "close_fix (fechar o jogo)");
-    apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix (clima)");
-    apply_fix_group(pid, MB_FIX, 2, "motion blur");
-    if (read_native_gfx()) fprintf(g_log, "graficos: nativos (sombras e volumetricos como o jogo vem)\n");
-    else apply_fix_group(pid, GFX_FIX, 3, "graficos (sombras, volumetricos)");
+    apply_fix_group(pid, MB_FIX, 2, "motion blur (a frame gen precisa)");
     int pct = read_res_pct(); build_res_fix(pct);
     fprintf(g_log, "resolucao interna: %d%%\n", pct);
-    apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)");
+    enforce_res(pid, pct);
     if (frozen) kill(pid, SIGCONT); }
   fclose(g_log);
-  notify(r == 1 ? "LPZ Framegen: third buffer + 128 MB pool ready" : "LPZ Framegen: not applied, see heap.txt");
+  notify(r == 1 ? "LPZ Framegen: getting 60 FPS ready..." : "LPZ Framegen: couldn't prepare the game. Close GTA VI and open it again");
   return r == 1 ? 0 : 1;
 }

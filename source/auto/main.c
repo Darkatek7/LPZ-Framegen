@@ -77,8 +77,8 @@ int main(void) {
   logf2("lpz framegen auto: residente");
   /* o que a frame gen precisa do GTA VI FPS Unlocker agora vem no proprio LPZ (boot3). Se ele estiver rodando junto,
    * ele pode destravar o FPS (o padrao dele e fps=60) e brigar com as mesmas correcoes: avisa. */
-  if (unlocker_running()) { logf2("aviso: GTA VI FPS Unlocker rodando junto (nao e preciso)"); notify("LPZ Framegen: GTA VI FPS Unlocker is not needed - remove it from autoload"); }
-  notify("LPZ Framegen: automatic frame generation active");
+  if (unlocker_running()) { logf2("aviso: GTA VI FPS Unlocker rodando junto (nao e preciso)"); notify("LPZ Framegen: an FPS unlocker is also running. Remove it from autoload, LPZ doesn't need it"); }
+  notify("LPZ Framegen is on. Start GTA VI to play at 60 FPS");
   for (int ciclo = 1; ; ciclo++) {
     char line[160];
     /* 1. sem jogo: dispara o boot3 (ele espera o jogo para sempre) */
@@ -102,7 +102,7 @@ int main(void) {
     }
     snprintf(line, sizeof line, "ciclo %d: jogo pid=%d 3o buffer=%d hdr=%d", ciclo, pid, ok, hdr); logf2(line);
     if (hdr) {
-      notify("LPZ Framegen: HDR is not supported yet - turn off HDR in PS5 settings");
+      notify("LPZ Framegen: 60 FPS doesn't work with HDR yet. Turn off HDR in the PS5 settings");
     } else if (ok) {
       sleep(8);                                     /* deixa a abertura assentar */
       if (find_game() == pid) {
@@ -110,7 +110,7 @@ int main(void) {
         snprintf(line, sizeof line, "ciclo %d: frame gen disparada rc=%d", ciclo, r); logf2(line);
       }
     } else {
-      notify("LPZ Framegen: third buffer missing, frame generation not started");
+      notify("LPZ Framegen: couldn't start this time. Close GTA VI and open it again");
     }
     /* 3. espera o jogo fechar */
     while (find_game() == pid) sleep(2);
